@@ -10,6 +10,8 @@ The decoder works out which kind of track it is on every time it powers up. You 
 
 It targets the **iLabs OpenDec02 V2.0** board (RP2040), which The Pi Hut sells as the "Open Source DCC Locomotive Decoder V2.0". gab-k's original USB and Legacy boards still build from the same source.
 
+[A video demonstration is available here.](https://youtu.be/r9EsDB-Nsj4)
+
 Made by [The Zero 1 Guy](https://www.youtube.com/@zero1guy).
 
 ## Features
