@@ -209,3 +209,19 @@ void controller_general(controller_parameter_t * ctrl_par);
  * @param ctrl_par Pointer to the controller parameter structure.
  */
 void init_controller(controller_parameter_t * ctrl_par);
+
+/**
+ * @def ANALOG_RAMP_MS
+ * @brief Analog DC mode: time for the motor level to ramp from 0 to 100 % (and back on direction change)
+ */
+#define ANALOG_RAMP_MS 250
+
+/**
+ * @def ANALOG_SUPPLY_SETTLE_US
+ * @brief Analog DC speed mode: settle time after switching the driver fully on before the supply is sampled
+ */
+#define ANALOG_SUPPLY_SETTLE_US 15
+
+/** @brief Analog DC speed mode: supply measurement interval while running / while stopped (ms) */
+#define ANALOG_SUPPLY_RUNNING_MS 50
+#define ANALOG_SUPPLY_STOPPED_MS 150

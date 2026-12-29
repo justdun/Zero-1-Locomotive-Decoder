@@ -5,6 +5,7 @@
 //////////////////////////
 
 #include "core0.h"
+#include "zero1.h"
 
 // Define pointer to CV array stored in flash memory, FLASH_TARGET_OFFSET is defined in CMakeLists.txt and depending on flash size,
 // it gets stored in the highest address flash sector possible, to avoid interference with the program code.
@@ -20,6 +21,17 @@ volatile absolute_time_t falling_edge_time, rising_edge_time;
 // Input bit buffer for DCC signal
 uint64_t input_bit_buffer = 0;
 dcc_ring_buffer_t dcc_r_buf = {0};
+
+// Track signal type. Decided automatically after power-up unless TRACK_MODE_DEFAULT forces one.
+// The decoder reboots whenever track power is lost, so detection runs again each time it is placed on a track.
+#ifndef TRACK_MODE_DEFAULT
+#define TRACK_MODE_DEFAULT TRACK_MODE_UNDECIDED
+#endif
+static volatile track_mode_t track_mode = TRACK_MODE_DEFAULT;
+static uint8_t dcc_valid_packets_seen = 0;
+static volatile uint32_t track_edge_count = 0;   // every track-signal edge
+static uint32_t dcc_valid_packets_total = 0;     // valid DCC packets since power-up (analog DC detection)
+static uint32_t zero1_frames_at_undecided = 0;   // Zero 1 frame count when track mode was last reset
 
 
 static void increment_ring_buffer_idx(size_t * idx, uint8_t ring_buffer_length) {
@@ -588,15 +600,426 @@ static void evaluate_packet(dcc_packet_t * packet) {
     }
 }
 
+static uint8_t zero1_slot(void);
+
+static void set_track_mode(track_mode_t const mode) {
+    track_mode = mode;
+    analog_mode = (mode == TRACK_MODE_ANALOG);
+    if (mode == TRACK_MODE_ANALOG) {
+        if (analog_direct_mode()) {
+            LOG(1, "Plain DC track detected - analog direct mode (CV_99 = 1), max motor voltage CV_102 = %u%%, soft-start CV_103 = %u\n", CV_ARRAY_FLASH[101], CV_ARRAY_FLASH[102]);
+        }
+        else {
+            LOG(1, "Plain DC track detected - analog speed mode: start at CV_97 = %u V, full speed at CV_98 = %u V\n", CV_ARRAY_FLASH[96], CV_ARRAY_FLASH[97]);
+        }
+        #if ZERO1_LIGHTS_DEFAULT_ON
+            update_active_functions(1, 0, false);
+        #endif
+    }
+    if (mode == TRACK_MODE_UNDECIDED) {
+        dcc_valid_packets_seen = 0;
+        zero1_frames_at_undecided = zero1_frames_received();
+    }
+    if (mode == TRACK_MODE_ZERO1) {
+        LOG(1, "Zero 1 track signal detected, running as Zero 1 loco %u (CV_100 = %u)\n", zero1_slot(), CV_ARRAY_FLASH[ZERO1_SLOT_CV_INDEX]);
+        #if ZERO1_LIGHTS_DEFAULT_ON
+            // Zero 1 has no function keys: switch F0 on so directional lights follow direction
+            update_active_functions(1, 0, false);
+        #endif
+    }
+    else if (mode == TRACK_MODE_DCC) {
+        LOG(1, "DCC track signal detected\n");
+    }
+}
+
+static uint8_t zero1_slot(void) {
+    // CV_100 outside 1..16 (e.g. left over from other firmware) -> use loco 1
+    const uint8_t slot = CV_ARRAY_FLASH[ZERO1_SLOT_CV_INDEX];
+    return (slot >= 1 && slot <= 16) ? slot : 1;
+}
+
+static uint32_t zero1_timeout_ms(void) {
+    // CV_101: 0.1 s steps; 0 (unset / left over from other firmware) = 1 s; 255 = never (handled by caller)
+    const uint8_t t = CV_ARRAY_FLASH[ZERO1_TIMEOUT_CV_INDEX];
+    return (t == 0) ? 1000u : 100u * t;
+}
+
+static void zero1_service(void) {
+    zero1_cmd_t cmd;
+    const uint8_t slot = zero1_slot();
+    if (zero1_poll(slot, &cmd)) {
+        // CV_29 bit 0 reverses the loco's direction, as on DCC decoders
+        const bool forward = cmd.forward ^ (bool)(CV_ARRAY_FLASH[28] & 0b00000001);
+        // Same pattern as repeated DCC speed packets: previous target always catches up
+        speed_step_target_prev = speed_step_target;
+        speed_step_target = zero1_to_speed_step(cmd.speed, forward);
+        if (get_direction_of_speed_step(speed_step_target) != get_direction_of_speed_step(speed_step_target_prev)) {
+            update_active_functions(0, 0, true);
+        }
+    }
+    else if (CV_ARRAY_FLASH[ZERO1_TIMEOUT_CV_INDEX] != 255
+             && zero1_ms_since_slot_seen() > zero1_timeout_ms()
+             && (speed_step_target & 0b01111111) > 1) {
+        // Our slot has disappeared from the track signal: stop (normal deceleration), keep direction
+        LOG(1, "Zero 1 signal for slot %u lost - stopping\n", slot);
+        speed_step_target_prev = speed_step_target;
+        speed_step_target = (speed_step_t)(speed_step_target & 0b10000000);
+    }
+}
+
+static void analog_service(void) {
+    // Called from the main loop. Detects plain DC track (no DCC packets, no Zero 1 frames) and follows its polarity.
+    static absolute_time_t window_start, last_sample;
+    static uint32_t samples = 0, positive_samples = 0;
+    static uint32_t packets_at_window_start = 0;
+    static uint32_t edges_at_window_start = 0;
+    static uint8_t dc_windows = 0, reverse_windows = 0;
+    if (!(CV_ARRAY_FLASH[28] & 0b00000100)) return;                 // CV_29 bit 2: analog mode disabled
+    if (track_mode == TRACK_MODE_DCC || track_mode == TRACK_MODE_ZERO1) return;
+    if (!cv_setup_check_done) return;
+
+    const absolute_time_t now = get_absolute_time();
+    if (absolute_time_diff_us(last_sample, now) >= ANALOG_SAMPLE_US) {
+        last_sample = now;
+        samples++;
+        // Input pin is pulled low when the sensed rail is positive (MOSFET on)
+        if (!gpio_get(DCC_INPUT_PIN)) positive_samples++;
+    }
+    if (absolute_time_diff_us(window_start, now) < ANALOG_WINDOW_MS * 1000) return;
+
+    // ---- end of a window ----
+    const uint32_t packets_now = dcc_valid_packets_total + zero1_frames_received();
+    const uint32_t packets = packets_now - packets_at_window_start;
+    const uint32_t pct = samples ? (100u * positive_samples) / samples : 0;
+    packets_at_window_start = packets_now;
+    const uint32_t edges_now = track_edge_count;
+    const uint32_t edges = edges_now - edges_at_window_start;
+    edges_at_window_start = edges_now;
+    window_start = now;
+    samples = 0;
+    positive_samples = 0;
+
+    const bool forward_polarity = pct >= ANALOG_FWD_MIN_PCT;
+    const bool forward = forward_polarity ^ (bool)(CV_ARRAY_FLASH[28] & 0b00000001);
+
+    if (track_mode == TRACK_MODE_ANALOG) {
+        if (packets >= ANALOG_LEAVE_PACKETS) {
+            LOG(1, "Track signal detected (%lu packets/frames in %u ms) - leaving analog mode\n", (unsigned long)packets, ANALOG_WINDOW_MS);
+            dc_windows = 0;
+            set_track_mode(TRACK_MODE_UNDECIDED);
+            return;
+        }
+        if (forward != analog_forward) {
+            if (++reverse_windows >= ANALOG_REVERSE_WINDOWS) {
+                reverse_windows = 0;
+                analog_forward = forward;
+                speed_step_target_prev = speed_step_target;
+                speed_step_target = forward ? SPEED_STEP_FORWARD_STOP : SPEED_STEP_REVERSE_STOP;
+                update_active_functions(0, 0, true);               // lights follow direction
+                LOG(1, "DC polarity changed - %s (rail positive %lu%%)\n", forward ? "forward" : "reverse", (unsigned long)pct);
+            }
+        }
+        else reverse_windows = 0;
+        return;
+    }
+
+    // Undecided
+    // A fast-switching signal that isn't (yet) decoded is not DC - e.g. Zero 1 seen in the wrong orientation
+    if (edges > ANALOG_MAX_EDGES) {
+        dc_windows = 0;
+        return;
+    }
+    if (packets > 0) {
+        dc_windows = 0;
+        return;
+    }
+    if (++dc_windows < ANALOG_ENTER_WINDOWS) return;
+    dc_windows = 0;
+    reverse_windows = 0;
+    analog_forward = forward;
+    speed_step_target = forward ? SPEED_STEP_FORWARD_STOP : SPEED_STEP_REVERSE_STOP;
+    speed_step_target_prev = speed_step_target;
+    LOG(1, "DC: no DCC packets or Zero 1 frames, rail positive %lu%% -> %s\n", (unsigned long)pct, forward ? "forward" : "reverse");
+    set_track_mode(TRACK_MODE_ANALOG);
+}
+
+// ---- Zero 1 CV programming (Accessory 91) ---------------------------------
+
+typedef enum { PROG_IDLE = 0, PROG_LOCO, PROG_CV, PROG_VALUE } prog_state_t;
+
+typedef struct {
+    uint16_t on_ms;
+    uint16_t off_ms;
+    bool buzz;
+} prog_segment_t;
+
+#define PROG_SEGMENTS 48
+static prog_segment_t prog_seg[PROG_SEGMENTS];
+static uint8_t prog_seg_wr = 0, prog_seg_rd = 0;
+
+static void prog_queue(uint16_t on_ms, uint16_t off_ms, bool buzz) {
+    const uint8_t next = (uint8_t)((prog_seg_wr + 1) % PROG_SEGMENTS);
+    if (next == prog_seg_rd) return;
+    prog_seg[prog_seg_wr] = (prog_segment_t){on_ms, off_ms, buzz};
+    prog_seg_wr = next;
+}
+
+static void prog_nudges(uint8_t count) {
+    // "count" audible beeps: the motor hums without moving the loco
+    for (uint8_t i = 0; i < count; i++) prog_queue(PROG_BEEP_MS, PROG_BEEP_GAP_MS, false);
+}
+
+static void prog_buzz(void) {
+    // Error: one long rough buzz
+    prog_queue(PROG_BUZZ_MS, PROG_BEEP_GAP_MS, true);
+}
+
+static void prog_pause(uint16_t ms) {
+    prog_queue(0, ms, false);
+}
+
+static void prog_motor_level(bool on, bool buzz, uint32_t elapsed_ms) {
+    const uint32_t max_lvl = _125M / (CV_ARRAY_FLASH[8] * 100 + 10000);
+    const uint8_t pct = (CV_ARRAY_FLASH[95] == 0 || CV_ARRAY_FLASH[95] > 100) ? 80 : CV_ARRAY_FLASH[95];   // CV_96
+    const uint16_t lvl = (uint16_t)((max_lvl * pct) / 100);
+    if (!on) {
+        pwm_set_gpio_level(MOTOR_FWD_PIN, 0);
+        pwm_set_gpio_level(MOTOR_REV_PIN, 0);
+        return;
+    }
+    // Beep: direction swapped every PROG_HUM_HALF_MS - the motor hums loudly but the loco stays put.
+    // Buzz: same, with every third half-period left off so it sounds rough.
+    const uint32_t half = elapsed_ms / PROG_HUM_HALF_MS;
+    if (buzz && (half % 3) == 2) {
+        pwm_set_gpio_level(MOTOR_FWD_PIN, 0);
+        pwm_set_gpio_level(MOTOR_REV_PIN, 0);
+        return;
+    }
+    const bool fwd = half & 1;
+    pwm_set_gpio_level(fwd ? MOTOR_REV_PIN : MOTOR_FWD_PIN, 0);
+    pwm_set_gpio_level(fwd ? MOTOR_FWD_PIN : MOTOR_REV_PIN, lvl);
+}
+
+static void prog_feedback_service(void) {
+    static bool running = false;
+    static absolute_time_t seg_start;
+    const absolute_time_t now = get_absolute_time();
+    if (!running) {
+        if (prog_seg_rd == prog_seg_wr) return;
+        running = true;
+        motor_feedback_active = true;
+        busy_wait_ms(2);                                           // let core1 see the flag
+        seg_start = now;
+    }
+    const prog_segment_t *const seg = &prog_seg[prog_seg_rd];
+    const uint32_t t = (uint32_t)(absolute_time_diff_us(seg_start, now) / 1000);
+    if (t < seg->on_ms) {
+        prog_motor_level(true, seg->buzz, t);
+    }
+    else if (t < (uint32_t)seg->on_ms + seg->off_ms) {
+        prog_motor_level(false, false, 0);
+    }
+    else {
+        prog_seg_rd = (uint8_t)((prog_seg_rd + 1) % PROG_SEGMENTS);
+        seg_start = now;
+        if (prog_seg_rd == prog_seg_wr) {
+            prog_motor_level(false, false, 0);
+            running = false;
+            motor_feedback_active = false;
+        }
+    }
+}
+
+static void prog_count_out(uint8_t value) {
+    // Value counted out digit by digit, hundreds first; a 0 digit is 10 nudges
+    prog_pause(PROG_READ_START_MS);
+    bool started = false;
+    const uint8_t digits[3] = {(uint8_t)(value / 100), (uint8_t)((value / 10) % 10), (uint8_t)(value % 10)};
+    for (uint8_t i = 0; i < 3; i++) {
+        if (!started && digits[i] == 0 && i < 2) continue;
+        if (started) prog_pause(PROG_READ_DIGIT_GAP_MS);
+        started = true;
+        prog_nudges(digits[i] == 0 ? 10 : digits[i]);
+    }
+}
+
+static void zero1_cv_programming_service(void) {
+    static prog_state_t state = PROG_IDLE;
+    static uint32_t number = 0;
+    static uint8_t digits = 0;
+    static uint8_t loco = 0;
+    static uint16_t cv = 0;
+    static bool for_us = false;
+    static absolute_time_t last_key;
+    zero1_acc_t acc;
+
+    prog_feedback_service();
+
+    if (state != PROG_IDLE && absolute_time_diff_us(last_key, get_absolute_time()) > (int64_t)PROG_TIMEOUT_MS * 1000) {
+        LOG(1, "Acc 91: timed out\n");
+        state = PROG_IDLE;
+    }
+    while (zero1_get_accessory(&acc)) {
+        last_key = get_absolute_time();
+        if (acc.number == PROG_ACC_NUMBER) {
+            if (!acc.left) {                                       // 91-> : start
+                state = PROG_LOCO;
+                number = 0;
+                digits = 0;
+                for_us = false;
+                LOG(1, "Acc 91: programming started - enter loco number\n");
+            }
+            else if (state != PROG_IDLE) {                         // 91<- : end
+                LOG(1, "Acc 91: programming ended\n");
+                state = PROG_IDLE;
+            }
+            continue;
+        }
+        if (state == PROG_IDLE) continue;
+
+        if (acc.left) {                                            // n<- : a digit
+            if (acc.number >= 1 && acc.number <= 10) {
+                const uint8_t d = (acc.number == 10) ? 0 : acc.number;
+                if (number < 10000) number = number * 10 + d;
+                digits++;
+            }
+            continue;
+        }
+
+        // any other key -> : accept
+        switch (state) {
+            case PROG_LOCO:
+                if (digits == 0 || number > 16) {
+                    LOG(1, "Acc 91: invalid loco number %lu\n", (unsigned long)number);
+                    prog_buzz();                                    // every loco buzzes
+                    state = PROG_IDLE;
+                    break;
+                }
+                loco = (uint8_t)number;
+                for_us = (loco == 0) || (loco == zero1_slot());
+                LOG(1, "Acc 91: loco %u%s - enter CV number\n", loco, for_us ? " (this loco)" : " (not this loco)");
+                if (for_us && (speed_step_target & 0b01111111) > 1) {
+                    LOG(1, "Acc 91: loco must be stopped\n");
+                    prog_buzz();
+                    state = PROG_IDLE;
+                    break;
+                }
+                if (for_us) prog_nudges(1);
+                state = PROG_CV;
+                break;
+            case PROG_CV:
+                if (digits == 0 || number < 1 || number > CV_ARRAY_SIZE) {
+                    LOG(1, "Acc 91: invalid CV number %lu\n", (unsigned long)number);
+                    if (for_us) prog_buzz();
+                    break;                                          // stay at the CV stage
+                }
+                cv = (uint16_t)number;
+                LOG(1, "Acc 91: CV %u - enter value, or -> to read\n", cv);
+                if (for_us) prog_nudges(1);
+                state = PROG_VALUE;
+                break;
+            case PROG_VALUE:
+                if (!for_us) {
+                    state = PROG_CV;
+                    break;
+                }
+                if (digits == 0) {                                  // read
+                    const uint8_t v = CV_ARRAY_FLASH[cv - 1];
+                    LOG(1, "Acc 91: read CV %u = %u\n", cv, v);
+                    prog_count_out(v);
+                }
+                else if (number > 255) {
+                    LOG(1, "Acc 91: invalid value %lu\n", (unsigned long)number);
+                    prog_buzz();
+                }
+                else if ((speed_step_target & 0b01111111) > 1) {
+                    LOG(1, "Acc 91: loco must be stopped\n");
+                    prog_buzz();
+                }
+                else {
+                    const uint8_t v = (uint8_t)number;
+                    LOG(1, "Acc 91: write CV %u = %u\n", cv, v);
+                    write_cv_handler((uint16_t)(cv - 1), v);
+                    // CV_8 = 8 (reset) and CV_7 = 7 (ADC offset) are commands, not stored values
+                    const bool ok = (CV_ARRAY_FLASH[cv - 1] == v) || (cv == 8 && v == 8) || (cv == 7 && v == 7);
+                    if (ok) prog_nudges(3);
+                    else prog_buzz();
+                    LOG(1, "Acc 91: write %s\n", ok ? "OK" : "failed");
+                }
+                state = PROG_CV;                                    // next CV for the same loco
+                break;
+            default:
+                break;
+        }
+        number = 0;
+        digits = 0;
+    }
+}
+
+static void analog_speed_service(void) {
+    // Analog DC speed mode: turn the measured track voltage into a speed step, like a DCC throttle.
+    // The loco waits for the voltage to stay above CV_97 for ANALOG_START_HOLD_MS, then starts from step 1,
+    // so a brief voltage spike or a stuttering controller doesn't make it lurch.
+    static bool above = false, running = false, last_forward = true;
+    static absolute_time_t above_since, last_log;
+    if (track_mode != TRACK_MODE_ANALOG || analog_direct_mode()) {
+        above = running = false;
+        return;
+    }
+    const absolute_time_t now = get_absolute_time();
+    const uint32_t dv = (10u * analog_supply_counts) / ADC_COUNTS_PER_VOLT;     // decivolts
+    const uint32_t start_dv = 10u * (CV_ARRAY_FLASH[96] ? CV_ARRAY_FLASH[96] : 7u);    // CV_97, 0 -> 7 V
+    uint32_t full_dv = 10u * (CV_ARRAY_FLASH[97] ? CV_ARRAY_FLASH[97] : 12u);         // CV_98, 0 -> 12 V
+    if (full_dv <= start_dv) full_dv = start_dv + 10u;
+
+    if (analog_forward != last_forward) {                          // direction changed: start again from stop
+        last_forward = analog_forward;
+        above = running = false;
+    }
+    uint8_t step = 0;
+    if (dv >= start_dv) {
+        if (!above) {
+            above = true;
+            above_since = now;
+        }
+        if (!running && absolute_time_diff_us(above_since, now) >= (int64_t)ANALOG_START_HOLD_MS * 1000) running = true;
+        if (running) {
+            const uint32_t over = (dv > full_dv ? full_dv : dv) - start_dv;
+            step = (uint8_t)(2u + (125u * over) / (full_dv - start_dv));
+            if (step > 127) step = 127;
+        }
+    }
+    else if (dv + ANALOG_STOP_HYSTERESIS_DV < start_dv) {
+        above = running = false;
+    }
+    else if (running) {
+        step = 2;                                                  // in the hysteresis band: crawl at step 1
+    }
+    const speed_step_t target = (speed_step_t)(step | (analog_forward ? 0x80 : 0x00));
+    if (target != speed_step_target) {
+        speed_step_target_prev = speed_step_target;
+        speed_step_target = target;
+    }
+    if (absolute_time_diff_us(last_log, now) >= 1000000) {
+        last_log = now;
+        LOG(2, "DC: supply %lu.%lu V, step %u %s\n", (unsigned long)(dv / 10), (unsigned long)(dv % 10), step, analog_forward ? "fwd" : "rev");
+    }
+}
+
 static void gpio_irq_cb(uint gpio, uint32_t events) {
     absolute_time_t start_time = get_absolute_time();
     // Check for rising edge on DCC input pin
     if ((events & GPIO_IRQ_EDGE_RISE) && (gpio == DCC_INPUT_PIN)) {
-        track_signal_rise(gpio, events);
+        track_edge_count++;
+        if (track_mode != TRACK_MODE_ZERO1) track_signal_rise(gpio, events);
+        // Zero 1 is decoded from both edge directions (the signal is inverted when the loco is turned round)
+        if (track_mode != TRACK_MODE_DCC) zero1_edge(start_time, true);
     }
     // Check for falling edge on DCC input pin
     else if ((events & GPIO_IRQ_EDGE_FALL) && (gpio == DCC_INPUT_PIN)) {
-        track_signal_fall(gpio, events);
+        track_edge_count++;
+        if (track_mode != TRACK_MODE_ZERO1) track_signal_fall(gpio, events);
+        if (track_mode != TRACK_MODE_DCC) zero1_edge(start_time, false);
     }
     absolute_time_t end_time = get_absolute_time();
     if (absolute_time_diff_us(start_time, end_time) > 20) {
@@ -670,6 +1093,7 @@ static void cv_setup_check() {
         LOG(1, "Detected ADC offset factory condidition (CV_172 == %u), running offset adjustment measurement function...\n", CV_ARRAY_FLASH[171]);
         adc_offset_adjustment(ADC_CALIBRATION_ITERATIONS);
     }
+    LOG(1, "DCC address CV_1 = %u, Zero 1 loco number CV_100 = %u (using %u), signal-loss timeout CV_101 = %u, CV_29 = %u (analog DC %s, CV_99 = %u)\n", CV_ARRAY_FLASH[0], CV_ARRAY_FLASH[ZERO1_SLOT_CV_INDEX], zero1_slot(), CV_ARRAY_FLASH[ZERO1_TIMEOUT_CV_INDEX], CV_ARRAY_FLASH[28], (CV_ARRAY_FLASH[28] & 0b00000100) ? "on" : "off", CV_ARRAY_FLASH[98]);
     LOG(1, "CV check done! Setting wait_for_cv_setup_check flag to false!\n");
     cv_setup_check_done = true;
 }
@@ -734,11 +1158,11 @@ int main() {
         // Initialize LED GPIO pin
         gpio_init(RP2040_DECODER_DEFAULT_LED_PIN);
         gpio_set_dir(RP2040_DECODER_DEFAULT_LED_PIN, GPIO_OUT);
-        // Blink LED once for 200ms to indicate startup
+        // Short LED blink to indicate startup (kept short so a brief power dip on DC track doesn't stall the loco)
         gpio_put(RP2040_DECODER_DEFAULT_LED_PIN, 1);
-        busy_wait_ms(200);
+        busy_wait_ms(60);
         gpio_put(RP2040_DECODER_DEFAULT_LED_PIN, 0);
-        busy_wait_ms(200);
+        busy_wait_ms(20);
     #endif
     
     // Initialize stdio when enabled
@@ -801,17 +1225,41 @@ int main() {
     
     // Endless loop
     while (true) {
-        // Check for new messages in ring buffer
+        bool busy = false;
+        // Check for new DCC messages in ring buffer
         if (dcc_r_buf.wr_idx != dcc_r_buf.rd_idx) {
-            absolute_time_t start_time = get_absolute_time();
-            evaluate_packet(&dcc_r_buf.packets[dcc_r_buf.rd_idx]);
+            dcc_packet_t *const packet = &dcc_r_buf.packets[dcc_r_buf.rd_idx];
+            if (track_mode != TRACK_MODE_ZERO1) {
+                if (error_detection(packet->length, packet->data)) {
+                    dcc_valid_packets_total++;
+                    if (track_mode != TRACK_MODE_DCC && ++dcc_valid_packets_seen >= TRACK_MODE_DETECT_COUNT) {
+                        set_track_mode(TRACK_MODE_DCC);
+                    }
+                }
+                absolute_time_t start_time = get_absolute_time();
+                evaluate_packet(packet);
+                absolute_time_t end_time = get_absolute_time();
+                if (absolute_time_diff_us(start_time, end_time) > 40) {
+                    LOG(1, "Time to evaluate message: %lld us\n", absolute_time_diff_us(start_time, end_time));
+                }
+            }
             increment_ring_buffer_idx(&dcc_r_buf.rd_idx, RING_BUFFER_PACKETS);
-            absolute_time_t end_time = get_absolute_time();
-            if (absolute_time_diff_us(start_time, end_time) > 40) {
-                LOG(1, "Time to evaluate message: %lld us\n", absolute_time_diff_us(start_time, end_time));
+            busy = true;
+        }
+        // Zero 1 frames
+        if (track_mode != TRACK_MODE_DCC) {
+            if (track_mode != TRACK_MODE_ZERO1 && zero1_frames_received() - zero1_frames_at_undecided >= TRACK_MODE_DETECT_COUNT) {
+                set_track_mode(TRACK_MODE_ZERO1);
+            }
+            zero1_update_stream(CV_ARRAY_FLASH[ZERO1_EDGE_CV_INDEX]);
+            if (track_mode == TRACK_MODE_ZERO1) {
+                zero1_service();
+                zero1_cv_programming_service();
             }
         }
-        else {
+        analog_service();
+        analog_speed_service();
+        if (!busy) {
             watchdog_update();
         }
     }

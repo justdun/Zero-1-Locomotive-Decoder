@@ -43,7 +43,7 @@ uint8_t CV_ARRAY_DEFAULT [CV_ARRAY_SIZE] = {
    //Bit_1, Bit_2, Bit_3, Bit_4, Bit_6 are currently not in use and therefore irrelevant.
    //Bit_0 is used to reverse direction i.e. 0 = normal; 1 = reverse
    //Bit_5 switches between basic and extended address i.e. 0 = basic address 1 = extended address
-   0b00000000,         //CV_29  -   Decoder Configuration
+   0b00000100,         //CV_29  -   Decoder Configuration (Bit 2 = analog DC mode enabled)
    /////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
    0b00000000,         //CV_30  -
    0b00010000,         //CV_31  -   Extended CV pointer Bits 8-15
@@ -118,15 +118,15 @@ uint8_t CV_ARRAY_DEFAULT [CV_ARRAY_SIZE] = {
    0b00000000,         //CV_93  -
    0b00000000,         //CV_94  -
    0b00000000,         //CV_95  -
-   0b00000000,         //CV_96  -
-   0b00000000,         //CV_97  -
-   0b00000000,         //CV_98  -
-   0b00000000,         //CV_99  -
-   0b00000000,         //CV_100  -
-   0b00000000,         //CV_101  -
-   0b00000000,         //CV_102  -
-   0b00000000,         //CV_103  -
-   0b00000000,         //CV_104  -
+   0b01010000,         //CV_96  -  Acc 91 feedback strength in % of full motor voltage (0 = 80%)   -   Default = 80
+   0b00000111,         //CV_97  -  Analog DC speed mode: track voltage (V) at which the loco starts at speed step 1   -   Default = 7
+   0b00001100,         //CV_98  -  Analog DC speed mode: track voltage (V) for full speed   -   Default = 12
+   0b00000000,         //CV_99  -  Analog DC mode type: 0 = speed mode (track voltage sets a speed step, BEMF control), 1 = direct (motor gets track voltage)   -   Default = 0
+   0b00000001,         //CV_100  -  Zero 1 loco number (1-16) used on Zero 1 track   -   Default = 1
+   0b00001010,         //CV_101  -  Zero 1 signal-loss timeout in 0.1 s steps (1-254; 0 = 1 s; 255 = never stop, run on stay-alive)   -   Default = 10 (1 s)
+   0b00000000,         //CV_102  -  Analog DC mode maximum motor voltage in % of track voltage (0 = 100%)   -   Default = 0
+   0b00001010,         //CV_103  -  Analog DC soft-start: time to reach full speed in 0.1 s steps (0 = 1 s)   -   Default = 10 (1 s)
+   0b00000000,         //CV_104  -  Zero 1 edge direction: 0 = automatic, 1 = falling, 2 = rising   -   Default = 0
    0b00000000,         //CV_105  - user data
    0b00000000,         //CV_106  - user data
    0b00000001,         //CV_107  - MSB Manufacturer ID for DIY https://www.decoderdb.com/database/decoderdb-list

@@ -51,6 +51,66 @@
  * @brief First dimension of dcc ring buffer array - meaning RING_BUFFER_PACKETS can be retained inside the buffer
  */
 #define RING_BUFFER_PACKETS 8
+
+/**
+ * @enum track_mode_t
+ * @brief Which track signal the decoder is running on.
+ */
+typedef enum {
+    TRACK_MODE_UNDECIDED = 0, /**< Still detecting after power-up */
+    TRACK_MODE_DCC = 1,       /**< NMRA DCC */
+    TRACK_MODE_ZERO1 = 2,     /**< Hornby Zero 1 */
+    TRACK_MODE_ANALOG = 3,    /**< Plain DC track (only with CV_29 bit 2 set) */
+} track_mode_t;
+
+/**
+ * @def TRACK_MODE_DETECT_COUNT
+ * @brief Valid DCC packets or complete Zero 1 frames needed to decide the track mode
+ */
+#define TRACK_MODE_DETECT_COUNT 3
+
+/**
+ * @brief Analog DC detection.
+ *
+ * Plain DC track is recognised by the absence of valid DCC packets and Zero 1 frames (not by the absence of
+ * edges, because PWM / feedback DC controllers and motor noise make plenty of edges). The track input is sampled
+ * every ANALOG_SAMPLE_US; the share of samples with the sensed rail positive gives the polarity, so pulsed DC works.
+ */
+#define ANALOG_WINDOW_MS 40           /**< Detection window */
+#define ANALOG_SAMPLE_US 200          /**< Polarity sample interval */
+#define ANALOG_ENTER_WINDOWS 3        /**< Quiet windows in a row before entering DC mode */
+#define ANALOG_REVERSE_WINDOWS 2      /**< Windows of opposite polarity in a row before reversing */
+#define ANALOG_FWD_MIN_PCT 5          /**< Sensed rail positive for at least this % of the window -> forward */
+#define ANALOG_LEAVE_PACKETS 2        /**< DCC packets + Zero 1 frames in one window that end DC mode */
+#define ANALOG_MAX_EDGES 40           /**< More edges than this in a window = a fast-switching signal, not DC */
+#define ANALOG_START_HOLD_MS 300      /**< Speed mode: voltage must stay above CV_97 this long before starting */
+#define ANALOG_STOP_HYSTERESIS_DV 5   /**< Speed mode: stop only 0.5 V below CV_97 */
+
+/**
+ * @brief Zero 1 CV programming with Accessory 91 (see the tech note).
+ *
+ * 91->            start (loco must be stopped)
+ * n<-             enter a digit (keys 1-10, 10 = 0); loco number, then CV number, then value
+ * any key ->      accept the number entered (not 91)
+ * -> with no digits at the value stage = read the CV (value counted out on the motor)
+ * 91<-            end
+ */
+#define PROG_ACC_NUMBER 91
+#define PROG_TIMEOUT_MS 60000         /**< Programming ends after this long with no key press */
+#define PROG_HUM_HALF_MS 4            /**< Feedback: motor direction swapped every 4 ms = 125 Hz hum, loco doesn't move */
+#define PROG_BEEP_MS 200              /**< Feedback: beep length */
+#define PROG_BEEP_GAP_MS 300          /**< Feedback: gap between beeps */
+#define PROG_BUZZ_MS 1200             /**< Feedback: error buzz length */
+#define PROG_READ_START_MS 1000       /**< Read: pause before the value is counted out */
+#define PROG_READ_DIGIT_GAP_MS 1500   /**< Read: pause between digits */
+
+/**
+ * @def ZERO1_LIGHTS_DEFAULT_ON
+ * @brief On Zero 1 track, switch F0 on at start so directional lights work
+ */
+#ifndef ZERO1_LIGHTS_DEFAULT_ON
+#define ZERO1_LIGHTS_DEFAULT_ON 1
+#endif
 /**
  * @def RING_BUFFER_BYTES
  * @brief Secoond dimension of dcc ring buffer array - meaning each packet can have a maximum size of RING_BUFFER_BYTES

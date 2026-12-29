@@ -338,6 +338,71 @@ void init_controller(controller_parameter_t *const ctrl_par) {
     LOG(1, "Motor controller initialization done!\n")
 }
 
+// Analog DC mode: motor gets (a set % of) the rectified track voltage in the direction given by track polarity.
+// Speed follows the controller voltage, like an ordinary DC loco. Ramps level up/down to avoid jerks.
+static void analog_drive(bool const reset) {
+    static absolute_time_t last_step;
+    static uint32_t level = 0;
+    static bool driven_forward = true;
+    if (reset) {                                                   // leaving analog mode: motor off, start from 0 next time
+        level = 0;
+        pwm_set_gpio_level(MOTOR_FWD_PIN, 0);
+        pwm_set_gpio_level(MOTOR_REV_PIN, 0);
+        return;
+    }
+    if (absolute_time_diff_us(last_step, get_absolute_time()) < 1000) return;   // 1 ms steps
+    last_step = get_absolute_time();
+
+    const uint32_t wrap = (_125M / (CV_ARRAY_FLASH[8] * 100 + 10000)) - 1;
+    const uint8_t pct = CV_ARRAY_FLASH[101];                       // CV_102
+    const uint32_t full = (pct == 0 || pct >= 100) ? wrap + 1 : ((wrap + 1) * pct) / 100;
+    const uint8_t soft = CV_ARRAY_FLASH[102];                      // CV_103: soft-start in 0.1 s steps
+    const uint32_t ramp_up_ms = (soft == 0) ? 1000u : 100u * soft;
+    const uint32_t step_up = (wrap + 1) / ramp_up_ms + 1;         // slow start (0 -> 100 % in CV_103)
+    const uint32_t step_down = (wrap + 1) / ANALOG_RAMP_MS + 1;   // fast stop / reverse (ANALOG_RAMP_MS)
+
+    uint32_t target = (analog_forward == driven_forward) ? full : 0;
+    if (level < target) level = (level + step_up > target) ? target : level + step_up;
+    else if (level > target) level = (level < target + step_down) ? target : level - step_down;
+    if (level == 0 && analog_forward != driven_forward) driven_forward = analog_forward;   // reverse only once stopped
+
+    pwm_set_gpio_level(driven_forward ? MOTOR_REV_PIN : MOTOR_FWD_PIN, 0);
+    pwm_set_gpio_level(driven_forward ? MOTOR_FWD_PIN : MOTOR_REV_PIN, (uint16_t)(level > 0xFFFF ? 0xFFFF : level));
+}
+
+// Analog DC speed mode: measure the track (supply) voltage. The driven half-bridge is switched fully on for a
+// moment so its output sits at supply voltage, which the BEMF divider on that side then reads.
+static void measure_supply(void) {
+    static absolute_time_t last;
+    const bool running = (speed_step_target & 0b01111111) > 1;
+    const uint32_t interval_ms = running ? ANALOG_SUPPLY_RUNNING_MS : ANALOG_SUPPLY_STOPPED_MS;
+    if (absolute_time_diff_us(last, get_absolute_time()) < (int64_t)interval_ms * 1000) return;
+    last = get_absolute_time();
+
+    const uint drive_pin = analog_forward ? MOTOR_FWD_PIN : MOTOR_REV_PIN;
+    const uint other_pin = analog_forward ? MOTOR_REV_PIN : MOTOR_FWD_PIN;
+    const uint slice_d = pwm_gpio_to_slice_num(drive_pin);
+    const uint slice_o = pwm_gpio_to_slice_num(other_pin);
+    const uint32_t cc_d = pwm_hw->slice[slice_d].cc;               // save current levels
+    const uint32_t cc_o = pwm_hw->slice[slice_o].cc;
+
+    pwm_set_gpio_level(other_pin, 0);
+    pwm_set_gpio_level(drive_pin, 0xFFFF);                          // above wrap = fully on
+    adc_select_input(analog_forward ? FWD_V_EMF_ADC_CHANNEL : REV_V_EMF_ADC_CHANNEL);
+    busy_wait_us(ANALOG_SUPPLY_SETTLE_US);
+    uint32_t sum = 0;
+    adc_run(true);
+    for (uint8_t i = 0; i < 8; i++) sum += adc_fifo_get_blocking();
+    adc_run(false);
+    pwm_hw->slice[slice_d].cc = cc_d;                               // restore
+    pwm_hw->slice[slice_o].cc = cc_o;
+    adc_fifo_drain();
+
+    const uint16_t counts = (uint16_t)(sum / 8);
+    // Light smoothing; jump straight to the first reading
+    analog_supply_counts = (analog_supply_counts == 0) ? counts : (uint16_t)((3u * analog_supply_counts + counts) / 4u);
+}
+
 bool controller_timer_callback(__unused struct repeating_timer *t) {
     controller_flag = true;
     return true;
@@ -376,8 +441,45 @@ void core1_entry() {
     LOG(1, "core1 initialization done!\n");
 
     // Endless loop
+    bool was_analog = false;
     while (true) {
-        if (controller_flag) {
+        if (motor_feedback_active) {
+            // core0 is using the motor for Zero 1 programming feedback
+            controller_flag = false;
+            speed_helper_flag = false;
+            watchdog_update();
+        }
+        else if (analog_mode && !analog_direct_mode()) {
+            // Analog DC speed mode: normal speed controller, speed step set by core0 from the track voltage
+            if (was_analog) {
+                was_analog = false;
+                analog_drive(true);
+            }
+            if (controller_flag) {
+                controller_general(ctrl_par);
+                controller_flag = false;
+            }
+            else if (speed_helper_flag) {
+                speed_helper(ctrl_par);
+                speed_helper_flag = false;
+            }
+            else {
+                measure_supply();
+                watchdog_update();
+            }
+        }
+        else if (analog_mode) {
+            was_analog = true;
+            analog_drive(false);
+            controller_flag = false;
+            speed_helper_flag = false;
+            watchdog_update();
+        }
+        else if (was_analog) {
+            was_analog = false;
+            analog_drive(true);
+        }
+        else if (controller_flag) {
             controller_general(ctrl_par);
             controller_flag = false;
         }

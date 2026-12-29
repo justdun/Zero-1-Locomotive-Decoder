@@ -365,6 +365,39 @@ extern speed_step_t speed_step_target_prev;
  */
 extern bool cv_setup_check_done;
 
+/**
+ * @brief Analog DC mode: true while the decoder runs on plain DC track (set by core0, used by core1)
+ */
+extern volatile bool analog_mode;
+
+/**
+ * @brief Analog DC mode direction, from track polarity (set by core0, used by core1)
+ */
+extern volatile bool analog_forward;
+
+/**
+ * @brief Analog DC speed mode: smoothed track (supply) voltage in ADC counts, measured by core1
+ */
+extern volatile uint16_t analog_supply_counts;
+
+/**
+ * @brief Set by core0 while it drives the motor itself for programming feedback (core1 leaves the motor alone)
+ */
+extern volatile bool motor_feedback_active;
+
+/**
+ * @def ADC_COUNTS_PER_VOLT
+ * @brief ADC counts per volt of motor-driver supply on the BEMF dividers (OpenDec02 V2.0, measured)
+ */
+#define ADC_COUNTS_PER_VOLT 159u
+
+/**
+ * @brief Analog DC mode type from CV_99: true = direct (motor gets track voltage), false = speed mode
+ */
+static inline bool analog_direct_mode(void) {
+    return CV_ARRAY_FLASH[98] == 1;
+}
+
 
 /**
  * @brief Indicates whether the core initialization for safe flash execution is complete.

@@ -10,6 +10,10 @@
 speed_step_t speed_step_target = SPEED_STEP_REVERSE_STOP;
 speed_step_t speed_step_target_prev = SPEED_STEP_REVERSE_STOP;
 bool cv_setup_check_done = false;
+volatile bool analog_mode = false;
+volatile bool analog_forward = true;
+volatile uint16_t analog_supply_counts = 0;
+volatile bool motor_feedback_active = false;
 bool flash_safe_execute_core_init_done = false;
 error_t error_state = 0;
 
