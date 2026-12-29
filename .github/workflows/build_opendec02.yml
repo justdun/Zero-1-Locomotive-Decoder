@@ -1,0 +1,61 @@
+name: Build OpenDec02 Zero 1 firmware
+
+on:
+  push:
+    branches:
+      - zero1-support
+    tags:
+      - "v*-zero1"          # e.g. v12-zero1 -> builds and publishes a release
+  pull_request:
+    branches:
+      - zero1-support
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build packages
+        run: sudo apt-get update && sudo apt-get install -y cmake gcc-arm-none-eabi libnewlib-arm-none-eabi libstdc++-arm-none-eabi-newlib build-essential
+
+      - name: Get Pico SDK 2.1.0
+        run: |
+          git clone --depth 1 -b 2.1.0 https://github.com/raspberrypi/pico-sdk.git
+          cd pico-sdk && git submodule update --init --depth 1 && cd ..
+          echo "PICO_SDK_PATH=$GITHUB_WORKSPACE/pico-sdk" >> $GITHUB_ENV
+
+      - name: Build normal firmware
+        run: |
+          cmake -B build -S Software -DCMAKE_BUILD_TYPE=Release -DPICO_BOARD=RP2040-Decoder-board-OpenDec02
+          cmake --build build -j
+
+      - name: Build debug-UART firmware
+        run: |
+          cmake -B build-debug -S Software -DCMAKE_BUILD_TYPE=Release -DPICO_BOARD=RP2040-Decoder-board-OpenDec02 -DLOGLEVEL=2 -DSTDIO_UART_ENABLED=1
+          cmake --build build-debug -j
+
+      - name: Name the files
+        run: |
+          VER="${GITHUB_REF_NAME%-zero1}"
+          case "$GITHUB_REF" in refs/tags/*) ;; *) VER="build-${GITHUB_SHA::7}";; esac
+          mkdir out
+          cp build/RP2040-Decoder.elf       "out/OpenDec02-Zero1-DC-$VER.elf"
+          cp build-debug/RP2040-Decoder.elf "out/OpenDec02-Zero1-DC-debug-uart-$VER.elf"
+          ls -l out
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: OpenDec02-firmware
+          path: out/*.elf
+
+      - name: Publish release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: out/*.elf
+          body_path: docs/zero1/RELEASE-NOTES.md
